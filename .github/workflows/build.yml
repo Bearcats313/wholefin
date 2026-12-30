@@ -16,7 +16,6 @@ on:
     paths: ['patches/**']
 
 permissions:
-  actions: read # to name the failed step in the issue
   contents: write
   issues: write
 
@@ -42,7 +41,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Find the official release
-        id: find
+        id: find-release
         env:
           REQUESTED: ${{ inputs.upstream_tag }}
         run: |
@@ -67,7 +66,8 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
       - name: Check that all secrets are set
-        if: steps.find.outputs.build == 'true'
+        id: check-secrets
+        if: steps.find-release.outputs.build == 'true'
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -86,27 +86,29 @@ jobs:
           fi
 
       - name: Get the patches
-        if: steps.find.outputs.build == 'true'
+        id: get-patches
+        if: steps.find-release.outputs.build == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: custom
           persist-credentials: false
 
       - name: Get the official source
-        if: steps.find.outputs.build == 'true'
+        id: get-source
+        if: steps.find-release.outputs.build == 'true'
         env:
-          TAG: ${{ steps.find.outputs.tag }}
+          TAG: ${{ steps.find-release.outputs.tag }}
         run: |
           # Full history and tags: the version number comes from them
           git clone --quiet "https://github.com/$UPSTREAM.git" upstream
           git -C upstream checkout --quiet --detach "refs/tags/$TAG"
 
       - name: Apply patches
-        id: patch
-        if: steps.find.outputs.build == 'true'
+        id: apply-patches
+        if: steps.find-release.outputs.build == 'true'
         working-directory: upstream
         env:
-          TAG: ${{ steps.find.outputs.tag }}
+          TAG: ${{ steps.find-release.outputs.tag }}
         run: |
           exec > >(tee "$RUNNER_TEMP/public.log") 2>&1
           git config user.name "github-actions[bot]"
@@ -140,18 +142,21 @@ jobs:
           echo "Version: $version"
 
       - name: Set up the toolchain
-        if: steps.find.outputs.build == 'true'
+        id: toolchain
+        if: steps.find-release.outputs.build == 'true'
         uses: ./upstream/.github/actions/setup
 
       # No secrets here, so this log is safe to quote in a public issue
       - name: Run unit tests
-        if: steps.find.outputs.build == 'true'
+        id: unit-tests
+        if: steps.find-release.outputs.build == 'true'
         working-directory: upstream
         run: |
           ./gradlew testDefaultDebugUnitTest 2>&1 | tee "$RUNNER_TEMP/public.log"
 
       - name: Build the app
-        if: steps.find.outputs.build == 'true'
+        id: build-app
+        if: steps.find-release.outputs.build == 'true'
         working-directory: upstream
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -166,9 +171,10 @@ jobs:
           ./gradlew assembleDefaultRelease
 
       - name: Rename and check the APKs
-        if: steps.find.outputs.build == 'true'
+        id: check-apks
+        if: steps.find-release.outputs.build == 'true'
         env:
-          VERSION: ${{ steps.patch.outputs.version }}
+          VERSION: ${{ steps.apply-patches.outputs.version }}
         run: |
           exec > >(tee "$RUNNER_TEMP/public.log") 2>&1
           tools="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/$BUILD_TOOLS_VERSION"
@@ -203,10 +209,11 @@ jobs:
           sha256sum dist/*
 
       - name: Publish a prerelease
-        if: steps.find.outputs.build == 'true'
+        id: publish
+        if: steps.find-release.outputs.build == 'true'
         env:
-          TAG: ${{ steps.find.outputs.tag }}
-          VERSION: ${{ steps.patch.outputs.version }}
+          TAG: ${{ steps.find-release.outputs.tag }}
+          VERSION: ${{ steps.apply-patches.outputs.version }}
         run: |
           rm -f "$RUNNER_TEMP/public.log"
           notes="Unofficial modified build of [Wholphin $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Not made or supported by the Wholphin project.
@@ -219,10 +226,10 @@ jobs:
           echo "Published $VERSION as a prerelease" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Close the failure issue
-        if: steps.find.outputs.build == 'true'
+        if: steps.find-release.outputs.build == 'true'
         continue-on-error: true
         env:
-          VERSION: ${{ steps.patch.outputs.version }}
+          VERSION: ${{ steps.apply-patches.outputs.version }}
         run: |
           for issue in $(gh issue list --state open --label "$FAILURE_LABEL" --json number --jq '.[].number'); do
             gh issue close "$issue" --comment "Fixed: $VERSION was built."
@@ -231,12 +238,12 @@ jobs:
       - name: Report the failure
         if: failure()
         env:
-          TAG: ${{ steps.find.outputs.tag }}
+          TAG: ${{ steps.find-release.outputs.tag }}
+          STEPS: ${{ toJSON(steps) }}
         run: |
           tag="${TAG:-unknown version}"
           run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
-          step="$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --jq '[.jobs[].steps[] | select(.conclusion == "failure") | .name] | first // "unknown"' || echo unknown)"
+          step="$(jq -r '[to_entries[] | select(.value.outcome == "failure") | .key] | first // "unknown"' <<< "$STEPS")"
           {
             echo "Building Wholphin **$tag** failed at the step **$step**. Nothing was published."
             echo
