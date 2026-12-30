@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wholphin custom build <custom-build@localhost>
+Date: Wed, 30 Dec 2026 23:23:17 +0000
+Subject: [PATCH] Open the TV guide directly for live TV channel groups
+
+The Live-TV Control Center Jellyfin plugin exposes channel groups as folders. Requesting
+a group's contents filters this device's channels, then returns a shortcut to Live TV.
+Follow that shortcut automatically instead of showing it as a folder with two tiles.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QQwc15gJRoqiko5JqSTsct
+---
+ .../ui/detail/CollectionFolderGeneric.kt      |  17 +++
+ .../ui/detail/livetv/LiveTvGroupRedirect.kt   |  97 +++++++++++++
+ .../ui/detail/LiveTvGroupRedirectNavTest.kt   | 135 ++++++++++++++++++
+ .../ui/detail/LiveTvGroupRedirectTest.kt      | 119 +++++++++++++++
+ 4 files changed, 368 insertions(+)
+ create mode 100644 app/src/main/java/com/github/damontecres/wholphin/ui/detail/livetv/LiveTvGroupRedirect.kt
+ create mode 100644 app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectNavTest.kt
+ create mode 100644 app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectTest.kt
+
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/detail/CollectionFolderGeneric.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/detail/CollectionFolderGeneric.kt
+index ccd7e556..6ac0cc78 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/ui/detail/CollectionFolderGeneric.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/detail/CollectionFolderGeneric.kt
+@@ -13,10 +13,15 @@ import com.github.damontecres.wholphin.data.filter.ItemFilterBy
+ import com.github.damontecres.wholphin.data.model.CollectionFolderFilter
+ import com.github.damontecres.wholphin.preferences.UserPreferences
+ import com.github.damontecres.wholphin.ui.components.CollectionFolderView
++import com.github.damontecres.wholphin.ui.components.CollectionFolderViewModel
++import com.github.damontecres.wholphin.ui.components.LoadingPage
+ import com.github.damontecres.wholphin.ui.components.ViewOptionsPoster
+ import com.github.damontecres.wholphin.ui.components.ViewOptionsWide
+ import com.github.damontecres.wholphin.ui.data.VideoSortOptions
++import com.github.damontecres.wholphin.ui.detail.livetv.redirectToLiveTvGuide
++import com.github.damontecres.wholphin.ui.detail.livetv.rememberCurrentFolder
+ import com.github.damontecres.wholphin.ui.preferences.PreferencesViewModel
++import com.github.damontecres.wholphin.ui.toServerString
+ import org.jellyfin.sdk.model.api.ItemSortBy
+ import java.util.UUID
+ 
+@@ -42,6 +47,18 @@ fun CollectionFolderGeneric(
+                 ViewOptionsWide
+             }
+         }
++    val navigationManager = preferencesViewModel.navigationManager
++    rememberCurrentFolder(navigationManager, itemId)?.let { folder ->
++        // Same key & arguments as CollectionFolderView below so they share one view model (and request)
++        val folderViewModel =
++            hiltViewModel<CollectionFolderViewModel, CollectionFolderViewModel.Factory>(
++                key = itemId.toServerString(),
++            ) { it.create(itemId.toServerString(), null, recursive, filter, true, viewOptions) }
++        if (redirectToLiveTvGuide(navigationManager, folder, folderViewModel.state)) {
++            LoadingPage(modifier)
++            return
++        }
++    }
+     CollectionFolderView(
+         preferences = preferences,
+         onClickItem = { index, item ->
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/detail/livetv/LiveTvGroupRedirect.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/detail/livetv/LiveTvGroupRedirect.kt
+new file mode 100644
+index 00000000..ac79d60d
+--- /dev/null
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/detail/livetv/LiveTvGroupRedirect.kt
+@@ -0,0 +1,97 @@
++package com.github.damontecres.wholphin.ui.detail.livetv
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
++import com.github.damontecres.wholphin.data.model.BaseItem
++import com.github.damontecres.wholphin.services.NavigationManager
++import com.github.damontecres.wholphin.ui.components.CollectionFolderState
++import com.github.damontecres.wholphin.ui.nav.Destination
++import com.github.damontecres.wholphin.util.successValue
++import kotlinx.coroutines.flow.StateFlow
++import org.jellyfin.sdk.model.api.BaseItemKind
++import org.jellyfin.sdk.model.api.CollectionType
++import timber.log.Timber
++import java.util.UUID
++
++/**
++ * Support for the "Live-TV Control Center" Jellyfin plugin, which exposes channel groups as folders.
++ *
++ * Requesting a group folder's contents makes the server filter this device's live TV channels to that
++ * group. The response is then just a shortcut to the Live TV view, optionally followed by a
++ * confirmation tile. These functions follow that shortcut automatically.
++ */
++private const val MAX_SHORTCUT_ITEMS = 2
++
++/**
++ * If the contents of a folder are only a shortcut to Live TV, get the [Destination] of the guide
++ *
++ * @return the destination or null if this is any other kind of folder
++ */
++fun findLiveTvShortcut(
++    folder: Destination?,
++    items: List<BaseItem?>?,
++): Destination.MediaItem? {
++    if (folder !is Destination.MediaItem || folder.type != BaseItemKind.FOLDER) return null
++    if (items == null || items.size !in 1..MAX_SHORTCUT_ITEMS) return null
++    val first = items[0] ?: return null
++    if (first.type != BaseItemKind.USER_VIEW || first.data.collectionType != CollectionType.LIVETV) return null
++    // The destination is also the key for the page's saved state & view models. Every group shares the
++    // same Live TV item ID, so include the folder's ID or else quickly switching between groups could
++    // reuse the previous group's channels. The Live TV page does not use initialSongId.
++    return Destination.MediaItem(first).copy(initialSongId = folder.itemId)
++}
++
++/**
++ * Swap the current page for another one, but only if the current page is still the expected one
++ *
++ * @return whether the page was replaced
++ */
++fun NavigationManager.replaceCurrent(
++    expected: Destination,
++    destination: Destination,
++): Boolean =
++    synchronized(this) {
++        if (backStack.lastOrNull() != expected) {
++            Timber.d("Not replacing, %s is no longer the current page", expected)
++            false
++        } else {
++            backStack[backStack.lastIndex] = destination
++            Timber.i("Replaced %s with %s", expected, destination)
++            true
++        }
++    }
++
++/**
++ * Get the current page if it is the ordinary folder with the given ID
++ */
++@Composable
++fun rememberCurrentFolder(
++    navigationManager: NavigationManager,
++    itemId: UUID,
++): Destination.MediaItem? =
++    remember(navigationManager, itemId) {
++        (navigationManager.backStack.lastOrNull() as? Destination.MediaItem)
++            ?.takeIf { it.itemId == itemId && it.type == BaseItemKind.FOLDER }
++    }
++
++/**
++ * Once the folder's contents have loaded, replaces the folder with the TV guide if it is a Live TV shortcut
++ *
++ * @return true if redirecting, so the folder's contents should not be shown
++ */
++@Composable
++fun redirectToLiveTvGuide(
++    navigationManager: NavigationManager,
++    folder: Destination.MediaItem,
++    folderState: StateFlow<CollectionFolderState>,
++): Boolean {
++    val state by folderState.collectAsState()
++    val guide = remember(folder, state.items) { findLiveTvShortcut(folder, state.items.successValue) }
++    LaunchedEffect(guide) {
++        if (guide != null) navigationManager.replaceCurrent(folder, guide)
++    }
++    return guide != null
++}
+diff --git a/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectNavTest.kt b/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectNavTest.kt
+new file mode 100644
+index 00000000..589e94d0
+--- /dev/null
++++ b/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectNavTest.kt
+@@ -0,0 +1,135 @@
++package com.github.damontecres.wholphin.ui.detail
++
++import android.app.Application
++import androidx.compose.material3.Text
++import androidx.compose.runtime.SideEffect
++import androidx.compose.runtime.mutableStateListOf
++import androidx.compose.ui.test.junit4.createComposeRule
++import androidx.compose.ui.test.onNodeWithText
++import androidx.navigation3.runtime.NavEntry
++import androidx.navigation3.ui.NavDisplay
++import com.github.damontecres.wholphin.data.model.BaseItem
++import com.github.damontecres.wholphin.services.NavigationManager
++import com.github.damontecres.wholphin.ui.components.CollectionFolderState
++import com.github.damontecres.wholphin.ui.components.ViewOptions
++import com.github.damontecres.wholphin.ui.detail.livetv.redirectToLiveTvGuide
++import com.github.damontecres.wholphin.ui.detail.livetv.rememberCurrentFolder
++import com.github.damontecres.wholphin.ui.nav.Destination
++import com.github.damontecres.wholphin.util.DataLoadingState
++import kotlinx.coroutines.flow.MutableStateFlow
++import org.jellyfin.sdk.model.api.BaseItemDto
++import org.jellyfin.sdk.model.api.BaseItemKind
++import org.jellyfin.sdk.model.api.CollectionType
++import org.junit.Assert.assertEquals
++import org.junit.Before
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++import java.util.UUID
++
++/**
++ * Runs the redirect inside of a real [NavDisplay]
++ */
++@Config(application = Application::class, sdk = [34])
++@RunWith(RobolectricTestRunner::class)
++class LiveTvGroupRedirectNavTest {
++    @get:Rule
++    val composeTestRule = createComposeRule()
++
++    private val liveTvId = UUID.randomUUID()
++    private val groupList = Destination.MediaItem(UUID.randomUUID(), BaseItemKind.COLLECTION_FOLDER, CollectionType.FOLDERS)
++    private val group = Destination.MediaItem(UUID.randomUUID(), BaseItemKind.FOLDER, CollectionType.UNKNOWN)
++    private val tiles =
++        listOf(
++            BaseItem(BaseItemDto(id = liveTvId, type = BaseItemKind.USER_VIEW, collectionType = CollectionType.LIVETV), false),
++            BaseItem(BaseItemDto(id = UUID.randomUUID(), type = BaseItemKind.FOLDER), false),
++        )
++    private val movies = listOf(BaseItem(BaseItemDto(id = UUID.randomUUID(), type = BaseItemKind.MOVIE), false))
++
++    private val navigationManager = NavigationManager()
++    private val folderState = MutableStateFlow(CollectionFolderState(viewOptions = ViewOptions()))
++    private var contentsShown = 0
++
++    @Before
++    fun setUp() {
++        navigationManager.backStack = mutableStateListOf(Destination.Home(), groupList, group)
++        composeTestRule.setContent {
++            NavDisplay(
++                backStack = navigationManager.backStack,
++                onBack = { navigationManager.backStack.removeAt(navigationManager.backStack.lastIndex) },
++                entryProvider = { key ->
++                    NavEntry(key) {
++                        when {
++                            key == groupList -> {
++                                Text("groups")
++                            }
++
++                            key is Destination.MediaItem && key.itemId == liveTvId -> {
++                                Text("guide")
++                            }
++
++                            key == group -> {
++                                val folder = rememberCurrentFolder(navigationManager, group.itemId)
++                                if (folder != null && redirectToLiveTvGuide(navigationManager, folder, folderState)) {
++                                    Text("redirecting")
++                                } else {
++                                    if (folderState.value.items is DataLoadingState.Success) SideEffect { contentsShown++ }
++                                    Text("folder")
++                                }
++                            }
++                        }
++                    }
++                },
++            )
++        }
++    }
++
++    private fun load(items: DataLoadingState<List<BaseItem?>>) {
++        folderState.value = folderState.value.copy(items = items)
++        composeTestRule.waitForIdle()
++    }
++
++    private fun back() {
++        composeTestRule.runOnIdle { navigationManager.backStack.removeAt(navigationManager.backStack.lastIndex) }
++        composeTestRule.waitForIdle()
++    }
++
++    @Test
++    fun `Opens the guide without showing the tiles and back returns to the groups`() {
++        composeTestRule.onNodeWithText("folder").assertExists()
++
++        load(DataLoadingState.Success(tiles))
++        composeTestRule.onNodeWithText("guide").assertExists()
++        assertEquals(0, contentsShown)
++        assertEquals(3, navigationManager.backStack.size)
++
++        back()
++        composeTestRule.onNodeWithText("groups").assertExists()
++        composeTestRule.onNodeWithText("guide").assertDoesNotExist()
++        assertEquals(listOf(Destination.Home(), groupList), navigationManager.backStack.toList())
++    }
++
++    @Test
++    fun `Failed request stays on the folder`() {
++        load(DataLoadingState.Error(Exception("test")))
++        composeTestRule.onNodeWithText("folder").assertExists()
++        assertEquals(group, navigationManager.backStack.last())
++    }
++
++    @Test
++    fun `Ordinary folder shows its contents`() {
++        load(DataLoadingState.Success(movies))
++        composeTestRule.onNodeWithText("folder").assertExists()
++        assertEquals(group, navigationManager.backStack.last())
++    }
++
++    @Test
++    fun `Back while loading does not open the guide`() {
++        back()
++        load(DataLoadingState.Success(tiles))
++        composeTestRule.onNodeWithText("groups").assertExists()
++        assertEquals(listOf(Destination.Home(), groupList), navigationManager.backStack.toList())
++    }
++}
+diff --git a/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectTest.kt b/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectTest.kt
+new file mode 100644
+index 00000000..721fdbbb
+--- /dev/null
++++ b/app/src/test/java/com/github/damontecres/wholphin/ui/detail/LiveTvGroupRedirectTest.kt
+@@ -0,0 +1,119 @@
++package com.github.damontecres.wholphin.ui.detail
++
++import com.github.damontecres.wholphin.data.model.BaseItem
++import com.github.damontecres.wholphin.services.NavigationManager
++import com.github.damontecres.wholphin.ui.detail.livetv.findLiveTvShortcut
++import com.github.damontecres.wholphin.ui.detail.livetv.replaceCurrent
++import com.github.damontecres.wholphin.ui.nav.Destination
++import org.jellyfin.sdk.model.api.BaseItemDto
++import org.jellyfin.sdk.model.api.BaseItemKind
++import org.jellyfin.sdk.model.api.CollectionType
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.util.UUID
++
++class LiveTvGroupRedirectTest {
++    private val liveTvId = UUID.randomUUID()
++    private val pluginFolder = Destination.MediaItem(UUID.randomUUID(), BaseItemKind.COLLECTION_FOLDER, CollectionType.FOLDERS)
++    private val sports = folder()
++    private val news = folder()
++    private val guideTile = item(BaseItemKind.USER_VIEW, CollectionType.LIVETV, liveTvId)
++    private val confirmationTile = item(BaseItemKind.FOLDER, CollectionType.UNKNOWN)
++
++    private fun folder() = Destination.MediaItem(UUID.randomUUID(), BaseItemKind.FOLDER, CollectionType.UNKNOWN)
++
++    private fun item(
++        type: BaseItemKind,
++        collectionType: CollectionType? = null,
++        id: UUID = UUID.randomUUID(),
++    ) = BaseItem(BaseItemDto(id = id, type = type, collectionType = collectionType), false)
++
++    @Test
++    fun `Guide and confirmation tiles open Live TV`() {
++        val result = findLiveTvShortcut(sports, listOf(guideTile, confirmationTile))
++
++        assertNotNull(result)
++        assertEquals(liveTvId, result!!.itemId)
++        assertEquals(BaseItemKind.USER_VIEW, result.type)
++        assertEquals(CollectionType.LIVETV, result.collectionType)
++    }
++
++    @Test
++    fun `Guide tile alone opens Live TV`() {
++        assertNotNull(findLiveTvShortcut(sports, listOf(guideTile)))
++    }
++
++    @Test
++    fun `Each group has its own destination so channels are not reused`() {
++        val items = listOf(guideTile, confirmationTile)
++
++        assertNotEquals(findLiveTvShortcut(sports, items), findLiveTvShortcut(news, items))
++        assertNotEquals(findLiveTvShortcut(sports, items), guideTile.destination())
++    }
++
++    @Test
++    fun `Not loaded, failed, or empty stays on the folder`() {
++        assertNull(findLiveTvShortcut(sports, null))
++        assertNull(findLiveTvShortcut(sports, emptyList()))
++        assertNull(findLiveTvShortcut(sports, listOf(null, null)))
++    }
++
++    @Test
++    fun `More than two items stays on the folder`() {
++        assertNull(findLiveTvShortcut(sports, listOf(guideTile, confirmationTile, confirmationTile)))
++    }
++
++    @Test
++    fun `Guide tile must be first`() {
++        assertNull(findLiveTvShortcut(sports, listOf(confirmationTile, guideTile)))
++        assertNull(findLiveTvShortcut(sports, listOf(confirmationTile)))
++    }
++
++    @Test
++    fun `Other contents stay on the folder`() {
++        assertNull(findLiveTvShortcut(sports, listOf(item(BaseItemKind.MOVIE))))
++        assertNull(findLiveTvShortcut(sports, listOf(item(BaseItemKind.USER_VIEW, CollectionType.MOVIES))))
++        assertNull(findLiveTvShortcut(sports, listOf(item(BaseItemKind.USER_VIEW))))
++        assertNull(findLiveTvShortcut(sports, listOf(item(BaseItemKind.FOLDER, CollectionType.LIVETV))))
++    }
++
++    @Test
++    fun `Only ordinary folders redirect`() {
++        val items = listOf(guideTile, confirmationTile)
++
++        assertNull(findLiveTvShortcut(pluginFolder, items))
++        assertNull(findLiveTvShortcut(sports.copy(type = BaseItemKind.PLAYLIST), items))
++        assertNull(findLiveTvShortcut(Destination.Favorites, items))
++        assertNull(findLiveTvShortcut(null, items))
++    }
++
++    @Test
++    fun `Back from the guide returns to the group list`() {
++        val guide = findLiveTvShortcut(sports, listOf(guideTile, confirmationTile))!!
++        val navigationManager = NavigationManager()
++        navigationManager.backStack = mutableListOf(Destination.Home(), pluginFolder, sports)
++
++        assertTrue(navigationManager.replaceCurrent(sports, guide))
++        assertEquals(listOf(Destination.Home(), pluginFolder, guide), navigationManager.backStack)
++
++        // Already replaced, so nothing more happens
++        assertFalse(navigationManager.replaceCurrent(sports, guide))
++        navigationManager.backStack.removeAt(navigationManager.backStack.lastIndex)
++        assertEquals(pluginFolder, navigationManager.backStack.last())
++    }
++
++    @Test
++    fun `Pressing back while loading does not open the guide`() {
++        val guide = findLiveTvShortcut(sports, listOf(guideTile, confirmationTile))!!
++        val navigationManager = NavigationManager()
++        navigationManager.backStack = mutableListOf(Destination.Home(), pluginFolder)
++
++        assertFalse(navigationManager.replaceCurrent(sports, guide))
++        assertEquals(listOf(Destination.Home(), pluginFolder), navigationManager.backStack)
++    }
++}
+-- 
+2.43.0
+
