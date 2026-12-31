@@ -24,7 +24,7 @@ index 8e8b259f..1ded34d9 100644
      compileSdk = libs.versions.compileSdk.getInt()
  
      defaultConfig {
--        applicationId = "com.github.damontecres.wholphin"
+-        applicationId = "does.not.exist"
 +        applicationId = "com.brennerstrategy.wholphin"
          minSdk = libs.versions.minSdk.getInt()
          targetSdk = libs.versions.targetSdk.getInt()
