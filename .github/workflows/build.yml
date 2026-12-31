@@ -100,8 +100,9 @@ jobs:
             echo "::error::The keystore has no key with the name in KEY_ALIAS"
             exit 1
           fi
-          if ! keytool -certreq -keystore "$keystore" -storepass:env KEY_STORE_PASSWORD -alias "$KEY_ALIAS" -keypass:env KEY_PASSWORD > /dev/null 2>&1; then
-            echo "::error::KEY_PASSWORD does not unlock the key. It should be the same as KEY_STORE_PASSWORD."
+          # This kind of keystore has one password for everything
+          if [[ "$KEY_PASSWORD" != "$KEY_STORE_PASSWORD" ]]; then
+            echo "::error::KEY_PASSWORD and KEY_STORE_PASSWORD must be the same"
             exit 1
           fi
 
