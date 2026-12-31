@@ -85,6 +85,26 @@ jobs:
             exit 1
           fi
 
+          # Try the key now rather than after a long build. keytool's own output stays out of the log.
+          keystore="$RUNNER_TEMP/check.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          if ! base64 -d <<< "$SIGNING_KEY" > "$keystore" 2>/dev/null; then
+            echo "::error::SIGNING_KEY is not valid base64 text. Copy it again."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$keystore" -storepass:env KEY_STORE_PASSWORD > /dev/null 2>&1; then
+            echo "::error::KEY_STORE_PASSWORD does not open the keystore in SIGNING_KEY"
+            exit 1
+          fi
+          if ! keytool -list -keystore "$keystore" -storepass:env KEY_STORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+            echo "::error::The keystore has no key with the name in KEY_ALIAS"
+            exit 1
+          fi
+          if ! keytool -certreq -keystore "$keystore" -storepass:env KEY_STORE_PASSWORD -alias "$KEY_ALIAS" -keypass:env KEY_PASSWORD > /dev/null 2>&1; then
+            echo "::error::KEY_PASSWORD does not unlock the key. It should be the same as KEY_STORE_PASSWORD."
+            exit 1
+          fi
+
       - name: Get the patches
         id: get-patches
         if: steps.find-release.outputs.build == 'true'
